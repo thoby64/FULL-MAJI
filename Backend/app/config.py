@@ -94,7 +94,7 @@ class Settings(BaseSettings):
 
     # ===== Invitation & Email Settings =====
     invite_token_expiry_hours: int = Field(default=72, alias="INVITE_TOKEN_EXPIRY_HOURS")
-    password_reset_token_expiry_hours: int = Field(default=2, alias="PASSWORD_RESET_TOKEN_EXPIRY_HOURS")
+    password_reset_token_expiry_hours: float = Field(default=0.5, alias="PASSWORD_RESET_TOKEN_EXPIRY_HOURS")
     resend_api_key: str = Field(default="", alias="RESEND_API_KEY")
     resend_from_email: str = Field(default="", alias="RESEND_FROM_EMAIL")
     resend_from_name: str = Field(default="Majiscope", alias="RESEND_FROM_NAME")

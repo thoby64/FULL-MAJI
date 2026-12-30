@@ -487,7 +487,15 @@ async def list_engineers(
     """List engineers with optional team and DMA filters."""
     base_query = db.query(Engineer)
 
-    if current_user.user_type == "dma_manager" and current_user.dma_id:
+    if current_user.user_type == "engineer":
+        if not current_user.team_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
+        if team_id and team_id != current_user.team_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
+        if dma_id and dma_id != current_user.dma_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
+        base_query = base_query.filter(Engineer.team_id == current_user.team_id)
+    elif current_user.user_type == "dma_manager" and current_user.dma_id:
         base_query = base_query.filter(Engineer.dma_id == current_user.dma_id)
     elif current_user.user_type == "utility_manager" and current_user.utility_id:
         base_query = base_query.join(DMA, DMA.id == Engineer.dma_id).filter(DMA.utility_id == current_user.utility_id)

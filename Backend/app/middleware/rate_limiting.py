@@ -53,6 +53,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         
         # Check if limit exceeded
         if len(self.request_history[client_ip]) >= self.requests_per_minute:
+            retry_after = max(1, int(60 - (now - self.request_history[client_ip][0]).total_seconds()))
             return JSONResponse(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 content={
@@ -61,6 +62,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                     "message": f"Rate limit exceeded. Max {self.requests_per_minute} requests per minute",
                     "timestamp": now.isoformat(),
                 },
+                headers={"Retry-After": str(retry_after)},
             )
         
         # Record this request

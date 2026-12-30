@@ -21,7 +21,7 @@ from app.schemas.user import (
     UserUpdate,
 )
 from app.security.auth import extract_user_from_token, hash_password
-from app.security.dependencies import CurrentUser
+from app.security.dependencies import CurrentUser, get_current_user, require_admin
 from app.services.activity_logs import audit_log
 from app.services.engineer_invites import (
     build_invite_url,
@@ -137,6 +137,7 @@ def _resolve_optional_actor(authorization: Optional[str], db: Session) -> Option
 async def list_users(
     skip: int = Query(0, ge=0),
     limit: int = Query(10, ge=1, le=100),
+    current_user: CurrentUser = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     total = db.query(User).count()
@@ -146,31 +147,10 @@ async def list_users(
 
 @users_router.get("/me", response_model=UserResponse)
 async def get_current_user_profile(
-    authorization: Optional[str] = Header(None),
+    current_user: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if not authorization:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing authentication token",
-        )
-
-    if authorization.startswith("Bearer "):
-        token = authorization.split(" ", 1)[1]
-    else:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid authorization header format",
-        )
-
-    user_info = extract_user_from_token(token)
-    if not user_info:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired token",
-        )
-
-    user_id = user_info["user_id"]
+    user_id = current_user.id
 
     user = db.query(User).filter(User.id == user_id).first()
     if user:
@@ -195,7 +175,7 @@ async def get_current_user_profile(
 
 
 @users_router.get("/{user_id}", response_model=UserResponse)
-async def get_user(user_id: str, db: Session = Depends(get_db)):
+async def get_user(user_id: str, current_user: CurrentUser = Depends(require_admin), db: Session = Depends(get_db)):
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(
@@ -209,10 +189,9 @@ async def get_user(user_id: str, db: Session = Depends(get_db)):
 async def invite_user(
     payload: UserInvitationCreate,
     request: Request,
-    authorization: Optional[str] = Header(None),
+    current_user: CurrentUser = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    current_user = _resolve_optional_actor(authorization, db)
     _check_email_uniqueness(payload.email, None, db)
 
     now = _utcnow()
@@ -270,10 +249,9 @@ async def invite_user(
 async def resend_user_invite(
     user_id: str,
     request: Request,
-    authorization: Optional[str] = Header(None),
+    current_user: CurrentUser = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    current_user = _resolve_optional_actor(authorization, db)
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
@@ -323,10 +301,9 @@ async def resend_user_invite(
 async def create_user(
     user_data: UserCreate,
     request: Request,
-    authorization: Optional[str] = Header(None),
+    current_user: CurrentUser = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    current_user = _resolve_optional_actor(authorization, db)
     _check_email_uniqueness(user_data.email, None, db)
 
     new_user = User(
@@ -364,10 +341,9 @@ async def update_user(
     user_id: str,
     user_data: UserUpdate,
     request: Request,
-    authorization: Optional[str] = Header(None),
+    current_user: CurrentUser = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    current_user = _resolve_optional_actor(authorization, db)
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(
@@ -419,20 +395,19 @@ async def patch_user(
     user_id: str,
     user_data: UserUpdate,
     request: Request,
-    authorization: Optional[str] = Header(None),
+    current_user: CurrentUser = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    return await update_user(user_id, user_data, request, authorization, db)
+    return await update_user(user_id, user_data, request, current_user, db)
 
 
 @users_router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_user(
     user_id: str,
     request: Request,
-    authorization: Optional[str] = Header(None),
+    current_user: CurrentUser = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    current_user = _resolve_optional_actor(authorization, db)
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(

@@ -4,7 +4,9 @@ Login, logout, token refresh, and token verification endpoints
 """
 
 from datetime import timedelta
+import asyncio
 import logging
+import time
 from typing import Optional, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
@@ -29,6 +31,7 @@ from app.services.engineer_invites import (
     send_password_reset_email,
 )
 from app.services.activity_logs import audit_log
+from app.security.rate_limit import client_ip, enforce_ip_and_account_limit, enforce_rate_limit
 
 
 # ============================================================================
@@ -236,6 +239,9 @@ async def login(
     http_request: Request,
     db: Session = Depends(get_db)
 ):
+    enforce_ip_and_account_limit(
+        http_request, bucket="auth-login", account=str(request.email), limit=8, window_seconds=900
+    )
     """
     Multi-table user login endpoint
     Checks User, UtilityManager, DMAManager, and Engineer tables
@@ -439,6 +445,24 @@ async def login(
             detail="Invalid email or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    account_status = getattr(attempted_account, "status", None)
+    account_status = getattr(account_status, "value", account_status)
+    if str(account_status).lower() != "active":
+        _audit_login_attempt(
+            db,
+            http_request=http_request,
+            email=str(request.email),
+            success=False,
+            reason="account inactive",
+            account=attempted_account,
+            account_type=attempted_account_type,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     
     # Create token pair
     tokens = create_token_pair(user_data['id'], user_data['email'])
@@ -601,6 +625,10 @@ async def request_password_reset(
     http_request: Request,
     db: Session = Depends(get_db),
 ):
+    started_at = time.monotonic()
+    enforce_ip_and_account_limit(
+        http_request, bucket="password-reset", account=str(payload.email), limit=3, window_seconds=3600
+    )
     success_message = (
         "If an account exists for this email, a password reset link has been sent. "
         "If the account has not finished setup yet, use the invitation email instead."
@@ -620,6 +648,7 @@ async def request_password_reset(
             error_message="account_not_found",
         )
         db.commit()
+        await asyncio.sleep(max(0, 0.35 - (time.monotonic() - started_at)))
         return {"message": success_message}
 
     if not getattr(account, "setup_completed_at", None):
@@ -637,13 +666,15 @@ async def request_password_reset(
             error_message="setup_incomplete",
         )
         db.commit()
+        await asyncio.sleep(max(0, 0.35 - (time.monotonic() - started_at)))
         return {"message": success_message}
 
     now = _utcnow()
     raw_token = generate_invite_token()
     account.password_reset_token_hash = hash_invite_token(raw_token)
     account.password_reset_sent_at = now
-    account.password_reset_expires_at = now + timedelta(hours=settings.password_reset_token_expiry_hours)
+    reset_expiry_hours = min(max(settings.password_reset_token_expiry_hours, 0.25), 0.5)
+    account.password_reset_expires_at = now + timedelta(hours=reset_expiry_hours)
 
     delivery = send_password_reset_email(
         recipient_email=account.email,
@@ -668,11 +699,8 @@ async def request_password_reset(
         delivery.method,
     )
 
-    return {
-        "message": success_message,
-        "delivery_message": delivery.message,
-        "reset_url": delivery.invite_url if delivery.method == "manual_link" else None,
-    }
+    await asyncio.sleep(max(0, 0.35 - (time.monotonic() - started_at)))
+    return {"message": success_message}
 
 
 @auth_router.get("/password-reset/validate", response_model=PasswordResetValidationResponse)
@@ -733,7 +761,11 @@ async def complete_password_reset(
 
 
 @auth_router.post("/refresh")
-async def refresh_token(request: RefreshTokenRequest):
+async def refresh_token(
+    request: RefreshTokenRequest,
+    http_request: Request,
+    db: Session = Depends(get_db),
+):
     """
     Refresh access token using refresh token
     
@@ -746,6 +778,7 @@ async def refresh_token(request: RefreshTokenRequest):
     Raises:
         HTTPException: If refresh token is invalid/expired
     """
+    enforce_rate_limit(http_request, bucket="auth-refresh-ip", identity=client_ip(http_request), limit=30, window_seconds=3600)
     payload = verify_token(request.refresh_token)
     
     if not payload or payload.get('type') != 'refresh':
@@ -756,6 +789,20 @@ async def refresh_token(request: RefreshTokenRequest):
     
     user_id = payload.get('user_id')
     email = payload.get('email')
+    enforce_rate_limit(http_request, bucket="auth-refresh-account", identity=str(user_id or email), limit=30, window_seconds=3600)
+
+    account = None
+    for model, _account_type in ACCOUNT_MODELS:
+        account = db.query(model).filter(model.id == user_id, model.email == email).first()
+        if account:
+            break
+    account_status = getattr(account, "status", None) if account else None
+    account_status = getattr(account_status, "value", account_status)
+    if not account or str(account_status).lower() != "active" or not getattr(account, "setup_completed_at", None):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired refresh token",
+        )
     
     # Create new access token
     new_access_token = create_token_pair(user_id, email)

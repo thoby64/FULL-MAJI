@@ -62,7 +62,7 @@ async def get_current_user(
         if scheme.lower() != "bearer":
             raise ValueError("Invalid authentication scheme")
     except ValueError:
-        logger.error(f"Invalid authorization header format: {authorization}")
+        logger.error("Invalid authorization header format")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid authorization header format",
@@ -84,10 +84,21 @@ async def get_current_user(
     user_id = user_info['user_id']
     email = user_info['email']
 
+    def ensure_account_active(account) -> None:
+        account_status = getattr(account, "status", None)
+        account_status = getattr(account_status, "value", account_status)
+        if str(account_status).lower() != "active" or not getattr(account, "setup_completed_at", None):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Account is inactive or setup is incomplete",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
     # Check User table (admin)
     user = db.query(User).filter(User.id == user_id).first()
     logger.info(f"User table lookup for id={user_id}: {user}")
     if user:
+        ensure_account_active(user)
         logger.info(f"Authenticated as user: {user.email}")
         return CurrentUser(
             id=user.id,
@@ -100,6 +111,7 @@ async def get_current_user(
     util_mgr = db.query(UtilityManager).filter(UtilityManager.id == user_id).first()
     logger.info(f"UtilityManager table lookup for id={user_id}: {util_mgr}")
     if util_mgr:
+        ensure_account_active(util_mgr)
         logger.info(f"Authenticated as utility_manager: {util_mgr.email}")
         return CurrentUser(
             id=util_mgr.id,
@@ -112,6 +124,7 @@ async def get_current_user(
     # Check DMAManager table
     dma_mgr = db.query(DMAManager).filter(DMAManager.id == user_id).first()
     if dma_mgr:
+        ensure_account_active(dma_mgr)
         return CurrentUser(
             id=dma_mgr.id,
             email=dma_mgr.email,
@@ -123,6 +136,7 @@ async def get_current_user(
     # Check Engineer table
     engineer = db.query(Engineer).filter(Engineer.id == user_id).first()
     if engineer:
+        ensure_account_active(engineer)
         return CurrentUser(
             id=engineer.id,
             email=engineer.email,

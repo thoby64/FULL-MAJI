@@ -44,6 +44,7 @@ from app.services.hierarchy import (
 )
 from app.services.push_notifications import create_notification_record, deliver_notifications_push
 from app.services.activity_logs import audit_log, log_report_activity
+from app.security.rate_limit import client_ip, enforce_rate_limit
 
 
 reports_router = APIRouter(prefix="/api/reports", tags=["reports"])
@@ -93,6 +94,33 @@ class ReportWithDetails(BaseModel):
     resolved_at: Optional[UTCDateTime] = None
     created_at: UTCDateTime
     updated_at: UTCDateTime
+
+
+class PublicReportResponse(BaseModel):
+    """Public-safe report projection; excludes reporter and staff information."""
+    id: str
+    tracking_id: str
+    description: Optional[str] = None
+    latitude: float
+    longitude: float
+    address: Optional[str] = None
+    region_name: Optional[str] = None
+    district_name: Optional[str] = None
+    photos: List[str] = []
+    report_photos: List[str] = []
+    priority: str
+    report_type: str
+    leakage_type: Optional[str] = None
+    status: str
+    utility_name: Optional[str] = None
+    dma_name: Optional[str] = None
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
+
+
+class PublicReportListResponse(BaseModel):
+    total: int
+    items: List[PublicReportResponse]
 
 
 class AssignReportRequest(BaseModel):
@@ -1019,6 +1047,16 @@ async def get_report_by_tracking_id(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Report not found",
         )
+
+    if current_user.user_type == "utility_manager" and report.utility_id != current_user.utility_id:
+        raise HTTPException(status_code=403, detail="Access denied")
+    if current_user.user_type == "dma_manager" and report.dma_id != current_user.dma_id:
+        raise HTTPException(status_code=403, detail="Access denied")
+    if current_user.user_type == "engineer" and (
+        not current_user.team_id or report.team_id != current_user.team_id or
+        (current_user.role != "team_leader" and report.assigned_engineer_id not in {None, current_user.id})
+    ):
+        raise HTTPException(status_code=403, detail="Access denied")
     
     # Check access
     if current_user.user_type == "utility_manager" and current_user.utility_id:
@@ -1130,13 +1168,14 @@ async def create_report(
     return _build_report_with_details(new_report, db)
 
 
-@reports_router.post("/anonymous", response_model=ReportWithDetails, status_code=status.HTTP_201_CREATED)
+@reports_router.post("/anonymous", response_model=PublicReportResponse, status_code=status.HTTP_201_CREATED)
 async def create_anonymous_report(
     report_data: AnonymousReportCreate,
     request: Request,
     db: Session = Depends(get_db),
 ):
     """Create a new anonymous report from mobile app (no authentication required)"""
+    enforce_rate_limit(request, bucket="public-report-create", identity=client_ip(request), limit=5, window_seconds=3600)
     import uuid
     import random
     import string
@@ -1238,21 +1277,23 @@ async def create_anonymous_report(
             logger.warning("Failed to deliver push notification for anonymous report %s: %s", tracking_id, exc)
 
     try:
-        return _build_report_with_details(new_report, db)
+        return _build_public_report_response(new_report, db)
     except Exception as exc:
         logger.warning(
             "Falling back to lightweight anonymous report response for %s after detail build failed: %s",
             tracking_id,
             exc,
         )
-        return _build_report_list_item(new_report)
+        return _build_public_report_response(new_report, db)
 
 
-@reports_router.get("/public/tracking/{tracking_id}", response_model=ReportWithDetails)
+@reports_router.get("/public/tracking/{tracking_id}", response_model=PublicReportResponse)
 async def get_public_report_by_tracking_id(
     tracking_id: str,
+    request: Request,
     db: Session = Depends(get_db),
 ):
+    enforce_rate_limit(request, bucket="public-report-read", identity=client_ip(request), limit=60, window_seconds=3600)
     report = db.query(Report).filter(Report.tracking_id == tracking_id).first()
     if not report:
         raise HTTPException(
@@ -1260,16 +1301,18 @@ async def get_public_report_by_tracking_id(
             detail="Report not found",
         )
 
-    return _build_report_with_details(report, db)
+    return _build_public_report_response(report, db)
 
 
-@reports_router.get("/public/history/{history_key}", response_model=ReportListResponse)
+@reports_router.get("/public/history/{history_key}", response_model=PublicReportListResponse)
 async def get_public_report_history(
     history_key: str,
+    request: Request,
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=100),
     db: Session = Depends(get_db),
 ):
+    enforce_rate_limit(request, bucket="public-report-read", identity=client_ip(request), limit=60, window_seconds=3600)
     cleaned_key = _clean_note(history_key)
     if not cleaned_key:
         raise HTTPException(
@@ -1280,19 +1323,20 @@ async def get_public_report_history(
     query = db.query(Report).filter(Report.public_history_key == cleaned_key)
     total = query.count()
     reports = query.order_by(Report.created_at.desc()).offset(skip).limit(limit).all()
-    return ReportListResponse(
+    return PublicReportListResponse(
         total=total,
-        items=[_build_report_with_details(report, db) for report in reports],
+        items=[_build_public_report_response(report, db) for report in reports],
     )
 
 
-@reports_router.post("/public/history/{history_key}/claim/{tracking_id}", response_model=ReportWithDetails)
+@reports_router.post("/public/history/{history_key}/claim/{tracking_id}", response_model=PublicReportResponse)
 async def claim_public_report_history(
     history_key: str,
     tracking_id: str,
     request: Request,
     db: Session = Depends(get_db),
 ):
+    enforce_rate_limit(request, bucket="public-report-claim", identity=client_ip(request), limit=10, window_seconds=3600)
     cleaned_key = _clean_note(history_key)
     if not cleaned_key:
         raise HTTPException(
@@ -1305,6 +1349,12 @@ async def claim_public_report_history(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Report not found",
+        )
+
+    if report.public_history_key and report.public_history_key != cleaned_key:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This report is already linked to a different history key",
         )
 
     report.public_history_key = cleaned_key
@@ -1319,17 +1369,19 @@ async def claim_public_report_history(
     )
     db.commit()
     db.refresh(report)
-    return _build_report_with_details(report, db)
+    return _build_public_report_response(report, db)
 
 
-@reports_router.get("/public/by-location", response_model=ReportListResponse)
+@reports_router.get("/public/by-location", response_model=PublicReportListResponse)
 async def get_reports_by_location(
+    request: Request,
     utility_id: str = Query(None),
     dma_id: str = Query(None),
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=100),
     db: Session = Depends(get_db),
 ):
+    enforce_rate_limit(request, bucket="public-report-read", identity=client_ip(request), limit=60, window_seconds=3600)
     """
     Get reports by utility/DMA (public, no auth needed)
     Useful for viewing anonymous/public reports submitted from mobile app
@@ -1349,9 +1401,9 @@ async def get_reports_by_location(
     # Build response with details
     items = []
     for report in reports:
-        items.append(_build_report_with_details(report, db))
+        items.append(_build_public_report_response(report, db))
     
-    return ReportListResponse(total=total, items=items)
+    return PublicReportListResponse(total=total, items=items)
 
 
 @reports_router.put("/{report_id}", response_model=ReportWithDetails)
@@ -1363,6 +1415,8 @@ async def update_report(
     db: Session = Depends(get_db),
 ):
     """Update report details (requires authentication)"""
+    if current_user.user_type == "engineer":
+        raise HTTPException(status_code=403, detail="Engineers must use the field-work status and evidence endpoints.")
     report = db.query(Report).filter(Report.id == report_id).with_for_update().first()
     
     if not report:
@@ -1539,6 +1593,9 @@ async def update_report_status(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only assigned engineers and team leaders can update field-work status",
         )
+
+    if current_user.role not in {"engineer", "team_leader"}:
+        raise HTTPException(status_code=403, detail="Unsupported engineer role")
 
     is_team_leader = bool(
         db.query(Team.id)
@@ -1917,7 +1974,9 @@ async def delete_report(
     current_user: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Delete report by ID (requires authentication)"""
+    """Delete report by ID (administrator only)."""
+    if current_user.user_type != "user":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only administrators can delete reports")
     report = db.query(Report).filter(Report.id == report_id).first()
     
     if not report:
@@ -2046,4 +2105,28 @@ def _build_report_with_details(report: Report, db: Session) -> ReportWithDetails
         resolved_at=report.resolved_at,
         created_at=report.created_at,
         updated_at=report.updated_at,
+    )
+
+
+def _build_public_report_response(report: Report, db: Session) -> PublicReportResponse:
+    detailed = _build_report_with_details(report, db)
+    return PublicReportResponse(
+        id=detailed.id,
+        tracking_id=detailed.tracking_id,
+        description=detailed.description,
+        latitude=detailed.latitude,
+        longitude=detailed.longitude,
+        address=detailed.address,
+        region_name=detailed.region_name,
+        district_name=detailed.district_name,
+        photos=detailed.photos,
+        report_photos=detailed.report_photos,
+        priority=detailed.priority,
+        report_type=detailed.report_type,
+        leakage_type=detailed.leakage_type,
+        status=detailed.status,
+        utility_name=detailed.utility_name,
+        dma_name=detailed.dma_name,
+        created_at=detailed.created_at,
+        updated_at=detailed.updated_at,
     )

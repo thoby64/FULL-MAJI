@@ -16,6 +16,7 @@ from app.models import ImageUpload, MediaStorageDeletion, Report, Team
 from app.config import settings
 from app.models.uploads import ImageTypeEnum
 from app.security.dependencies import CurrentUser, get_current_user
+from app.security.rate_limit import client_ip, enforce_rate_limit
 from app.services.activity_logs import audit_log
 from app.services.image_service import compress_image_if_needed, validate_image
 from app.services.media_storage import delete_object, get_object, new_storage_key, put_object
@@ -25,6 +26,21 @@ logger = logging.getLogger(__name__)
 uploads_router = APIRouter(prefix="/api/uploads", tags=["uploads"])
 
 MAX_VIDEO_SIZE = 25 * 1024 * 1024  # 25MB
+MAX_UPLOAD_READ_SIZE = max(MAX_VIDEO_SIZE, 5 * 1024 * 1024)
+
+
+async def _read_limited_upload(file: UploadFile) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(min(1024 * 1024, MAX_UPLOAD_READ_SIZE + 1 - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_UPLOAD_READ_SIZE:
+            raise HTTPException(status_code=413, detail="Uploaded file exceeds the maximum allowed size")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _build_upload_response(image_upload: ImageUpload):
@@ -148,7 +164,7 @@ async def upload_image(
     Upload an image or video file and store media bytes in configured object storage.
     """
     try:
-        file_data = await file.read()
+        file_data = await _read_limited_upload(file)
         stored_data, mime_type, final_width, final_height = _validate_media_upload(file, file_data)
 
         if report_id:
@@ -244,8 +260,9 @@ async def upload_public_image(
     db: Session = Depends(get_db),
 ):
     """Anonymous/public image or video upload for the public reporting app."""
+    enforce_rate_limit(request, bucket="public-media-upload", identity=client_ip(request), limit=10, window_seconds=3600)
     try:
-        file_data = await file.read()
+        file_data = await _read_limited_upload(file)
         stored_data, mime_type, final_width, final_height = _validate_media_upload(file, file_data)
 
         image_upload = _store_media(db,

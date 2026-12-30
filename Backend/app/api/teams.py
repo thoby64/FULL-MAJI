@@ -162,7 +162,17 @@ async def list_teams(
         selectinload(Team.reports),
     )
 
-    if current_user.user_type == "dma_manager" and current_user.dma_id:
+    if current_user.user_type == "engineer":
+        if not current_user.team_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
+        if dma_id or utility_id:
+            team = db.query(Team).filter(Team.id == current_user.team_id).first()
+            if not team or (dma_id and dma_id != team.dma_id) or (
+                utility_id and utility_id != _get_team_utility_id(team, db)
+            ):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
+        query = query.filter(Team.id == current_user.team_id)
+    elif current_user.user_type == "dma_manager" and current_user.dma_id:
         query = query.filter(Team.dma_id == current_user.dma_id)
     elif current_user.user_type == "utility_manager" and current_user.utility_id:
         query = query.join(DMA, DMA.id == Team.dma_id).filter(DMA.utility_id == current_user.utility_id)
